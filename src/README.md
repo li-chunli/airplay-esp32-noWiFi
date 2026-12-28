@@ -10,6 +10,6 @@
 ## 更新官方源码
 
 1. 执行 `./download.sh` 下载官网当前的 Beta。要复现指定版本，可执行 `./download.sh <完整提交 SHA>`。
-2. 执行 `./compile.sh extract`，确认两份补丁仍能应用。脚本会给新的源码提交和补丁组合创建独立目录。
+2. 执行 `./compile.sh extract`，确认两份补丁仍能应用。源码或补丁变化时，脚本会更新 `build/sources/` 并在下次编译时清理旧缓存。
 3. 若上游修改了对应代码，调整冲突的补丁并重新执行 `./compile.sh extract`。
-4. 执行 `./compile.sh` 生成整包。日志和固件都在 `build/<构建标识>/`，成功时末行会显示完整固件路径。
+4. 执行 `./compile.sh` 生成整包。日志和固件都在 `build/output/`，成功时末行会显示完整固件路径。

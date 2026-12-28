@@ -3,6 +3,9 @@ set -euo pipefail
 
 root_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 archive="$root_dir/airplay-esp32.tar.gz"
+build_root="$root_dir/build"
+source_dir="$build_root/sources"
+build_dir="$build_root/output"
 firmware_name=airplay-esp32s3-n16r8-beta-full-8mb.bin
 
 usage() {
@@ -15,12 +18,12 @@ usage() {
   incremental  复用已有编译缓存；首次运行自动配置和编译
   clean        只清空编译目录，保留源码和已下载的依赖
 
-全局固件：build/<构建标识>/airplay-esp32s3-n16r8-beta-full-8mb.bin
-解压源码：build/sources/<构建标识>/
-编译日志：build/<构建标识>/build.log
+全局固件：build/output/airplay-esp32s3-n16r8-beta-full-8mb.bin
+解压源码：build/sources/
+编译日志：build/output/build.log
 编译目标：ESP32-S3-N16R8（16 MB Flash，8 MB Octal PSRAM）
 可用 JOBS 指定并行编译数，默认 4。
-补丁按文件名排序应用；源码提交或补丁变化时使用新的构建标识。
+补丁按文件名排序应用；源码提交或补丁变化时自动全量重编。
 HELP
 }
 
@@ -45,29 +48,27 @@ PYCODE
     shopt -s nullglob
     patch_files=("$root_dir"/src/*.patch)
     shopt -u nullglob
-    local build_key="$archive_commit"
+    build_key="$archive_commit"
     if (( ${#patch_files[@]} )); then
         local patch_hash
         patch_hash="$(sha256sum -- "${patch_files[@]}" | cut -c1-64 | sha256sum)"
-        build_key+="-${patch_hash:0:16}"
+        build_key+="-${patch_hash%% *}"
     fi
-    source_root="$root_dir/build/sources"
-    source_dir="$source_root/$build_key"
-    build_dir="$root_dir/build/$build_key"
+}
+
+cache_matches() {
+    [[ -f "$1/.build-key" && "$(<"$1/.build-key")" == "$build_key" ]]
 }
 
 extract_source() {
-    if [[ -f "$source_dir/components/u8g2/CMakeLists.txt" && -f "$source_dir/CMakeLists.txt" ]]; then
+    if cache_matches "$source_dir" &&
+       [[ -f "$source_dir/components/u8g2/CMakeLists.txt" && -f "$source_dir/CMakeLists.txt" ]]; then
         printf '源码已就绪：%s\n' "$source_dir"
         return
     fi
-    if [[ -e "$source_dir" || -L "$source_dir" ]]; then
-        printf '源码目录已存在但内容不完整：%s\n' "$source_dir" >&2
-        return 1
-    fi
-    mkdir -p -- "$source_root"
+    mkdir -p -- "$build_root"
     local staging_dir u8g2_dir
-    staging_dir="$(mktemp -d "$source_root/.extract.XXXXXXXX")"
+    staging_dir="$(mktemp -d "$build_root/.extract.XXXXXXXX")"
     u8g2_dir="$staging_dir/components/u8g2"
     (
         trap 'rm -rf -- "$staging_dir"' EXIT
@@ -105,9 +106,11 @@ PYCODE
         local patch_file
         for patch_file in "${patch_files[@]}"; do
             printf '应用补丁：%s\n' "${patch_file##*/}"
-            GIT_CEILING_DIRECTORIES="$source_root" \
+            GIT_CEILING_DIRECTORIES="$build_root" \
                 git -C "$staging_dir" apply --no-index "$patch_file"
         done
+        printf '%s\n' "$build_key" > "$staging_dir/.build-key"
+        rm -rf -- "$source_dir"
         mv -T -- "$staging_dir" "$source_dir"
     )
     printf '源码已解压：%s\n' "$source_dir"
@@ -174,6 +177,7 @@ CONFIG
             -DSDKCONFIG="$build_dir/sdkconfig" \
             "-DSDKCONFIG_DEFAULTS=config/sdkconfig.defaults;config/sdkconfig.defaults.esp32s3;$build_dir/sdkconfig.defaults.n16r8" \
             -DFIRMWARE_BETA=ON
+        printf '%s\n' "$build_key" > "$build_dir/.build-key"
     fi
     cmake --build "$build_dir" --parallel "$jobs"
     merge_firmware
@@ -187,7 +191,9 @@ build_firmware() {
         printf 'JOBS 必须是正整数。\n' >&2
         return 1
     fi
-    if [[ "$mode" == full ]]; then
+    if [[ "$mode" == full ]] || ! cache_matches "$build_dir" ||
+       ! cache_matches "$source_dir"; then
+        mode=full
         clean_build
     fi
     mkdir -p -- "$build_dir/tmp"
@@ -201,19 +207,21 @@ fi
 
 case "${1:-auto}" in
     -h|--help|help) usage; exit ;;
-    auto|extract|full|incremental|clean) select_archive ;;
+    auto|extract|full|incremental|clean) ;;
     *) usage >&2; exit 2 ;;
 esac
 
+mkdir -p -- "$build_root"
+exec 9>"$build_root/.compile.lock"
+flock -x 9
+if [[ "${1:-auto}" == clean ]]; then
+    clean_build
+    exit
+fi
+select_archive
+
 case "${1:-auto}" in
-    auto)
-        if [[ -d "$build_dir" ]]; then
-            build_firmware incremental
-        else
-            build_firmware full
-        fi
-        ;;
+    auto) build_firmware incremental ;;
     extract) extract_source ;;
     full|incremental) build_firmware "$1" ;;
-    clean) clean_build ;;
 esac
