@@ -1,0 +1,409 @@
+--- a/config/sdkconfig.defaults.esp32s3
++++ b/config/sdkconfig.defaults.esp32s3
+@@ -5,6 +5,9 @@
+ # configuration, from config/boards/<id>.json and the Hardware page.
+ 
+ CONFIG_SPIRAM_MODE_OCT=y
++CONFIG_WIFI_DIRECT_AIRPLAY=y
++CONFIG_DEFAULT_AP_SSID="Airplay"
++CONFIG_MDNS_PREDEF_NETIF_AP=y
+ 
+ # Internal RAM is the limit once a display, Ethernet, Wi-Fi, AirPlay and (on
+ # a uac build) USB audio are all resident. On top of the .bss the base
+--- a/data/www/index.html
++++ b/data/www/index.html
+@@ -457,7 +457,7 @@
+ function a(href,text){var e=Shell.el('a','btn btn-secondary',text);e.href=href;return e;}
+ 
+ function showInfo(i){
+-  $('setup-card').hidden=!!(i.wifi_connected||i.eth_connected);
++  $('setup-card').hidden=!!(i.wifi_connected||i.eth_connected||i.ap_up);
+   $('i-fw').textContent=i.firmware_version||'-';
+   $('i-up').textContent=uptime(i.uptime_s);
+   $('i-heap').textContent=Math.round(i.free_heap/1024)+' KB';
+--- a/data/www/network.html
++++ b/data/www/network.html
+@@ -22,7 +22,7 @@
+ <div><label>PHY</label><span id='n-phy'>-</span></div>
+ <div class='full'><label>Access point (BSSID)</label><span id='n-bssid'>-</span></div>
+ </div></div>
+-<div class='card'><h2>Wi-Fi</h2>
++<div class='card' id='wifi-config'><h2>Wi-Fi</h2>
+ <button class='btn btn-secondary' onclick='scanWiFi()' id='scan-btn'>Scan for networks</button>
+ <p class='hint'>Scanning interrupts playback for a moment.</p>
+ <div id='wifi-list' class='wifi-list'></div>
+@@ -57,7 +57,8 @@
+ function msg(id,txt,type){var e=$(id);e.className='msg '+type;e.textContent=txt;}
+ 
+ function showInfo(i){
+-  $('n-link').textContent=i.eth_connected?'Ethernet':i.wifi_connected?'Wi-Fi':'Not connected';
++  $('n-link').textContent=i.eth_connected?'Ethernet':i.wifi_connected?'Wi-Fi':i.ap_up?'Wi-Fi hotspot':'Not connected';
++  $('wifi-config').hidden=!!i.direct_ap;
+   $('n-ip').textContent=i.ip||'-';
+   $('n-mac').textContent=i.mac||'-';
+   $('n-eth-box').hidden=!i.eth_supported;
+--- a/data/www/shell.js
++++ b/data/www/shell.js
+@@ -260,6 +260,7 @@
+   if(s.name)document.title=document.title.replace(/ - .*$/,'')+' - '+s.name;
+   var t,c;
+   if(s.link==='ethernet'){t='Ethernet · '+s.ip;c='ok';}
++  else if(s.link==='ap'){t='Wi-Fi hotspot · '+s.ip;c='ok';}
+   else if(s.link==='wifi'){
+     t='Wi-Fi · '+s.ip+(s.rssi!=null?' · '+s.rssi+' dBm':'');
+     c=s.rssi!=null&&s.rssi<-75?'warn':'ok';
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -95,6 +95,11 @@
+     endmenu
+ 
+     menu "WiFi Configuration"
++    config WIFI_DIRECT_AIRPLAY
++        bool "AirPlay over a standalone WiFi access point"
++        help
++            Advertise AirPlay over the ESP32 hotspot without joining a router.
++
+     config DEFAULT_AP_SSID
+         string "Access Point SSID"
+         default "ESP32-AirPlay-Setup"
+--- a/main/main.c
++++ b/main/main.c
+@@ -148,24 +148,33 @@
+ }
+ #endif
+ 
++static bool airplay_network_available(void) {
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  return ethernet_is_connected() || wifi_is_ap_up();
++#else
++  return ethernet_is_connected() || wifi_is_connected();
++#endif
++}
++
+ static void network_monitor_task(void *pvParameters) {
+   (void)pvParameters;
+-  bool had_network = ethernet_is_connected() || wifi_is_connected();
+-  bool dns_running = !had_network;
++  // Check the first time through even if the AP came up during boot.
++  bool had_network = false;
+   bool wifi_started = wifi_is_connected() || !ethernet_is_connected();
+   bool had_eth = ethernet_is_connected();
+ 
+-  // Start captive portal DNS if no network yet
++#ifndef CONFIG_WIFI_DIRECT_AIRPLAY
++  bool dns_running = !airplay_network_available();
+   if (dns_running) {
+     dns_server_start(AP_IP_ADDR);
+   }
++#endif
+ 
+   while (1) {
+     vTaskDelay(pdMS_TO_TICKS(2000));
+ 
+     bool eth_up = ethernet_is_connected();
+     bool wifi_up = wifi_is_connected();
+-    bool has_network = eth_up || wifi_up;
+ 
+     // Ethernet just came up — stop WiFi entirely
+     if (eth_up && !had_eth && wifi_started) {
+@@ -175,7 +184,7 @@
+       wifi_up = false;
+     }
+ 
+-    // Ethernet dropped — bring up WiFi (AP + STA)
++    // Ethernet dropped — bring up WiFi
+     if (!eth_up && had_eth) {
+       ESP_LOGI(TAG, "Ethernet down — starting WiFi as fallback");
+       wifi_init_apsta(NULL, NULL);
+@@ -183,6 +192,17 @@
+     }
+ 
+     had_eth = eth_up;
++    bool has_network = airplay_network_available();
++
++#ifndef CONFIG_WIFI_DIRECT_AIRPLAY
++    if (has_network && dns_running) {
++      dns_server_stop();
++      dns_running = false;
++    } else if (!has_network && !dns_running) {
++      dns_server_start(AP_IP_ADDR);
++      dns_running = true;
++    }
++#endif
+ 
+     if (has_network == had_network) {
+       continue;
+@@ -195,20 +215,14 @@
+       // underneath whoever is already driving it; each owner restarts the
+       // services itself once it goes idle.
+       bool output_owned = false;
++#ifdef CONFIG_BT_A2DP_ENABLE
++      output_owned = settings_bt_enabled() && bt_a2dp_sink_is_connected();
++#endif
+ #ifdef CONFIG_USB_AUDIO_SINK
+       output_owned = output_owned || usb_audio_sink_is_streaming();
+ #endif
+       if (!output_owned) {
+         start_airplay_services();
+-      }
+-      if (dns_running) {
+-        dns_server_stop();
+-        dns_running = false;
+-      }
+-    } else {
+-      if (!dns_running) {
+-        dns_server_start(AP_IP_ADDR);
+-        dns_running = true;
+       }
+     }
+ 
+@@ -238,7 +252,7 @@
+       return;
+     }
+ #endif
+-    if (ethernet_is_connected() || wifi_is_connected()) {
++    if (airplay_network_available()) {
+       start_airplay_services();
+     }
+   }
+@@ -264,7 +278,7 @@
+   if (s_airplay_started) {
+     // The stream end stopped the playback task; AirPlay still wants it.
+     audio_output_start();
+-  } else if (ethernet_is_connected() || wifi_is_connected()) {
++  } else if (airplay_network_available()) {
+     start_airplay_services();
+   }
+ }
+@@ -318,7 +332,7 @@
+     ESP_LOGI(TAG, "BT disconnected — re-enabling AirPlay");
+     bt_coex_post(BT_COEX_EVT_BT_DISCONNECTED);
+     playback_control_set_source(PLAYBACK_SOURCE_NONE);
+-    if (ethernet_is_connected() || wifi_is_connected()) {
++    if (airplay_network_available()) {
+       start_airplay_services();
+     }
+   }
+@@ -544,6 +558,10 @@
+   if (!eth_available) {
+     wifi_init_apsta(NULL, NULL);
+ 
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++    ESP_LOGI(TAG, "Join '%s' for AirPlay and http://192.168.4.1",
++             CONFIG_DEFAULT_AP_SSID);
++#else
+     // Wait for initial WiFi connection if credentials exist
+     if (settings_has_wifi_credentials()) {
+       if (!wifi_wait_connected(30000)) {
+@@ -552,6 +570,7 @@
+     } else {
+       ESP_LOGI(TAG, "Connect to 'ESP32-AirPlay-Setup' -> http://192.168.4.1");
+     }
++#endif
+   } else {
+     ESP_LOGI(TAG, "Ethernet connected — skipping WiFi");
+   }
+@@ -573,8 +592,6 @@
+   }
+ #endif
+   web_server_start(80);
+-  task_create_spiram(network_monitor_task, "net_mon", 4096, NULL, 5, NULL,
+-                     NULL);
+   log_dram("web server");
+ 
+ #ifdef CONFIG_USB_AUDIO_SINK
+@@ -597,7 +614,7 @@
+   }
+ #endif
+ 
+-  bool connected = eth_available || wifi_is_connected();
++  bool connected = airplay_network_available();
+   bool output_owned = false;
+ #ifdef CONFIG_USB_AUDIO_SINK
+   // A host already streaming owns the output; the sink restarts AirPlay
+@@ -628,6 +645,9 @@
+   }
+ #endif
+ 
++  task_create_spiram(network_monitor_task, "net_mon", 4096, NULL, 5, NULL,
++                     NULL);
++
+   // Boot baseline: free internal DRAM once WiFi (and BT, where enabled) are
+   // resident but before any stream is active.  Compare against the
+   // "Buffered start" log to see the headroom available for WiFi/TCP buffers.
+--- a/main/network/web_server.c
++++ b/main/network/web_server.c
+@@ -384,6 +384,7 @@
+   return ESP_OK;
+ }
+ 
++#ifndef CONFIG_WIFI_DIRECT_AIRPLAY
+ // Captive portal detection handlers
+ // These endpoints are requested by various OS to detect captive portals
+ static esp_err_t captive_portal_redirect(httpd_req_t *req) {
+@@ -410,6 +411,8 @@
+ static esp_err_t captive_windows_handler(httpd_req_t *req) {
+   return captive_portal_redirect(req);
+ }
++
++#endif
+ 
+ static esp_err_t wifi_scan_handler(httpd_req_t *req) {
+   wifi_ap_record_t *ap_list = NULL;
+@@ -1576,6 +1579,10 @@
+   cJSON_AddStringToObject(info, "device_name", device_name);
+   cJSON_AddBoolToObject(info, "wifi_connected", wifi_connected);
+   cJSON_AddBoolToObject(info, "eth_connected", eth_connected);
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  cJSON_AddBoolToObject(info, "direct_ap", true);
++  cJSON_AddBoolToObject(info, "ap_up", wifi_is_ap_up());
++#endif
+ #ifdef CONFIG_ETH_W5500_ENABLED
+   cJSON_AddBoolToObject(info, "eth_supported", true);
+ #else
+@@ -1762,6 +1769,12 @@
+       cJSON_AddNumberToObject(json, "rssi", ap.rssi);
+     }
+   }
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  else if (wifi_is_ap_up()) {
++    link = "ap";
++    wifi_get_ip_str(ip_str, sizeof(ip_str));
++  }
++#endif
+   cJSON_AddStringToObject(json, "link", link);
+   cJSON_AddStringToObject(json, "ip", ip_str);
+ 
+@@ -4318,6 +4331,7 @@
+                                  .handler = fs_download_handler};
+   register_uri(&fs_download_uri);
+ 
++#ifndef CONFIG_WIFI_DIRECT_AIRPLAY
+   // Captive portal detection endpoints
+   // Apple iOS/macOS
+   httpd_uri_t apple_captive1 = {.uri = "/hotspot-detect.html",
+@@ -4343,6 +4357,7 @@
+   register_uri(&windows_captive);
+   windows_captive.uri = "/redirect";
+   register_uri(&windows_captive);
++#endif
+ 
+ #ifdef HAS_BQ_API
+   if (bq_available()) {
+@@ -4458,8 +4473,7 @@
+   sendspin_register(s_server);
+ #endif
+ 
+-  ESP_LOGI(TAG, "Web server started on port %d with captive portal support",
+-           port);
++  ESP_LOGI(TAG, "Web server started on port %d", port);
+   return ESP_OK;
+ }
+ 
+--- a/main/network/wifi.c
++++ b/main/network/wifi.c
+@@ -314,16 +314,19 @@
+ void wifi_init_apsta(const char *ap_ssid, const char *ap_password) {
+   wifi_init_base();
+ 
++#ifndef CONFIG_WIFI_DIRECT_AIRPLAY
+   if (!s_sta_netif) {
+     s_sta_netif = esp_netif_create_default_wifi_sta();
+     char dev_name[65];
+     settings_get_device_name(dev_name, sizeof(dev_name));
+     wifi_set_hostname(dev_name);
+   }
++#endif
+   if (!s_ap_netif) {
+     s_ap_netif = esp_netif_create_default_wifi_ap();
+   }
+ 
++#ifndef CONFIG_WIFI_DIRECT_AIRPLAY
+   // Configure STA
+   char ssid[33] = {0};
+   char password[65] = {0};
+@@ -348,6 +351,8 @@
+   sta_config.sta.threshold.authmode =
+       password[0] != '\0' ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+ 
++#endif
++
+   // Configure AP and save for later re-enable
+   const char *default_ssid = ap_ssid ? ap_ssid : CONFIG_DEFAULT_AP_SSID;
+   const char *default_password =
+@@ -389,16 +394,24 @@
+ 
+   s_retry_num = 0;
+ 
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
++#else
+   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_config));
++#endif
+   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &s_ap_config));
+   set_ap_bandwidth();
+   ESP_ERROR_CHECK(esp_wifi_start());
+ 
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  ESP_LOGI(TAG, "Direct AirPlay hotspot: %s", default_ssid);
++#else
+   ESP_LOGI(TAG, "AP+STA mode started: AP SSID=%s", default_ssid);
+   if (has_credentials) {
+     ESP_LOGI(TAG, "Connecting to WiFi: %s", ssid);
+   }
++#endif
+ }
+ 
+ bool wifi_wait_connected(uint32_t timeout_ms) {
+@@ -432,13 +445,22 @@
+   return s_sta_connected;
+ }
+ 
++bool wifi_is_ap_up(void) {
++  return s_ap_netif && esp_netif_is_netif_up(s_ap_netif);
++}
++
+ esp_err_t wifi_get_ip_str(char *ip_str, size_t len) {
+-  if (!s_sta_netif || !ip_str || len == 0) {
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  esp_netif_t *netif = s_ap_netif;
++#else
++  esp_netif_t *netif = s_sta_netif;
++#endif
++  if (!netif || !ip_str || len == 0) {
+     return ESP_ERR_INVALID_ARG;
+   }
+ 
+   esp_netif_ip_info_t ip_info;
+-  esp_err_t err = esp_netif_get_ip_info(s_sta_netif, &ip_info);
++  esp_err_t err = esp_netif_get_ip_info(netif, &ip_info);
+   if (err == ESP_OK) {
+     snprintf(ip_str, len, IPSTR, IP2STR(&ip_info.ip));
+   }
+--- a/main/network/wifi.h
++++ b/main/network/wifi.h
+@@ -31,6 +31,9 @@
+  */
+ bool wifi_is_connected(void);
+ 
++/** True when the hotspot network interface is ready. */
++bool wifi_is_ap_up(void);
++
+ /**
+  * Get current IP address as string
+  * @param ip_str Output buffer
+--- a/main/settings.c
++++ b/main/settings.c
+@@ -439,7 +439,11 @@
+   }
+ 
+   // Return default if not found or error
++#ifdef CONFIG_WIFI_DIRECT_AIRPLAY
++  strncpy(name, "Airplay", len - 1);
++#else
+   strncpy(name, SETTINGS_DEFAULT_DEVICE_NAME, len - 1);
++#endif
+   name[len - 1] = '\0';
+   return ESP_OK;
+ }

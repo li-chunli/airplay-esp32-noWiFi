@@ -1,0 +1,20 @@
+diff --git a/config/boards/esp32s3-generic.json b/config/boards/esp32s3-generic.json
+--- a/config/boards/esp32s3-generic.json
++++ b/config/boards/esp32s3-generic.json
+@@ -5,10 +5,11 @@
+   "generic": true,
+   "i2s": {
+-    "mclk": 8,
+-    "bck": 11,
+-    "ws": 13,
+-    "dout": 12,
+-    "gnd": 14
++    "mclk": null,
++    "bck": 42,
++    "ws": 1,
++    "dout": 2,
++    "gnd": null,
++    "vcc": null
+   },
+   "dac": {
+     "type": "none"
